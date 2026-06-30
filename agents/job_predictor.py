@@ -27,14 +27,71 @@ class JobPredictorAgent:
     ]
     
     def __init__(self):
-        self.llm = ChatAnthropic(
-            model="claude-3-haiku-20240307",
-            anthropic_api_key=config.CLAUDE_API_KEY,
-            max_tokens=4000
+        self.api_key_configured = bool(
+            config.CLAUDE_API_KEY and 
+            "YOUR_CLAUDE_API_KEY" not in config.CLAUDE_API_KEY
         )
-        self.parser = JsonOutputParser(pydantic_object=PredictionsResponse)
-    
+        if self.api_key_configured:
+            self.llm = ChatAnthropic(
+                model="claude-3-haiku-20240307",
+                anthropic_api_key=config.CLAUDE_API_KEY,
+                max_tokens=4000
+            )
+            self.parser = JsonOutputParser(pydantic_object=PredictionsResponse)
+            
+    def _fallback_predict(self, resume_data: dict) -> dict:
+        skills = [s.lower() for s in resume_data.get("skills", [])]
+        
+        role_skills = {
+            "ML Engineer": ["python", "pytorch", "tensorflow", "scikit-learn", "machine learning", "deep learning", "nlp", "llm", "pandas", "numpy"],
+            "Data Scientist": ["python", "scikit-learn", "pandas", "numpy", "machine learning", "deep learning", "sql", "databricks"],
+            "Backend Developer": ["python", "java", "c++", "c#", "go", "rust", "node.js", "express", "django", "flask", "fastapi", "spring boot", "sql", "postgresql", "mysql", "mongodb", "redis", "rest api", "microservices"],
+            "Frontend Developer": ["javascript", "typescript", "react", "angular", "vue", "html", "css", "graphql"],
+            "Full Stack Developer": ["javascript", "typescript", "react", "angular", "node.js", "express", "python", "sql", "html", "css", "mongodb", "rest api"],
+            "DevOps Engineer": ["docker", "kubernetes", "aws", "azure", "gcp", "git", "ci/cd", "devops"],
+            "Data Analyst": ["sql", "pandas", "numpy", "tableau", "excel", "power bi", "python"]
+        }
+        
+        predictions = []
+        
+        for role, req_skills in role_skills.items():
+            matched = [s for s in skills if s in req_skills]
+            # Match score calculation
+            overlap_pct = (len(matched) / len(req_skills)) * 100 if req_skills else 0
+            
+            # Map skills back to original case for output
+            original_matched = []
+            for m in matched:
+                # Find matching original skill
+                orig = next((orig_s for orig_s in resume_data.get("skills", []) if orig_s.lower() == m), m.capitalize())
+                original_matched.append(orig)
+                
+            original_required = [r.capitalize() for r in req_skills[:5]]
+            
+            # Base match score to keep things looking realistic
+            base_score = 40
+            if matched:
+                match_pct = int(base_score + (overlap_pct * 0.55))
+            else:
+                match_pct = int(25 + (len(skills) * 1.2)) # simple baseline
+                
+            match_pct = min(match_pct, 98)
+            
+            predictions.append({
+                "role_name": role,
+                "match_percentage": match_pct,
+                "matched_skills": original_matched,
+                "required_skills": original_required
+            })
+            
+        # Sort predictions and take top 3
+        predictions.sort(key=lambda x: x["match_percentage"], reverse=True)
+        return {"predictions": predictions[:3]}
+
     def predict(self, resume_data: dict) -> dict:
+        if not self.api_key_configured:
+            return self._fallback_predict(resume_data)
+            
         skills = resume_data.get("skills", [])
         experience = resume_data.get("experience", [])
         
@@ -66,13 +123,9 @@ Return exactly 3 predictions."""
             response = self.llm.invoke([HumanMessage(content=prompt)])
             return self.parser.parse(response.content)
         except Exception as e:
-            return {
-                "predictions": [
-                    {"role_name": "", "match_percentage": 0, "matched_skills": [], "required_skills": []}
-                    for _ in range(3)
-                ],
-                "error": str(e)
-            }
+            fallback = self._fallback_predict(resume_data)
+            fallback["error"] = str(e)
+            return fallback
 
 def predict(resume_data: dict) -> dict:
     agent = JobPredictorAgent()

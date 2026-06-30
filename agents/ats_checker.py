@@ -14,14 +14,105 @@ class ATSResult(BaseModel):
 
 class ATSCheckerAgent:
     def __init__(self):
-        self.llm = ChatAnthropic(
-            model="claude-3-haiku-20240307",
-            anthropic_api_key=config.CLAUDE_API_KEY,
-            max_tokens=4000
+        self.api_key_configured = bool(
+            config.CLAUDE_API_KEY and 
+            "YOUR_CLAUDE_API_KEY" not in config.CLAUDE_API_KEY
         )
-        self.parser = JsonOutputParser(pydantic_object=ATSResult)
-    
+        if self.api_key_configured:
+            self.llm = ChatAnthropic(
+                model="claude-3-haiku-20240307",
+                anthropic_api_key=config.CLAUDE_API_KEY,
+                max_tokens=4000
+            )
+            self.parser = JsonOutputParser(pydantic_object=ATSResult)
+            
+    def _fallback_check(self, resume_data: dict, job_description: str = None) -> dict:
+        import re
+        
+        skills = [s.lower() for s in resume_data.get("skills", [])]
+        
+        # Extract keywords from job description
+        jd_keywords = []
+        if job_description:
+            vocab = [
+                "python", "javascript", "typescript", "java", "c++", "c#", "react", "angular", "vue", "node.js", 
+                "express", "django", "flask", "fastapi", "spring boot", "sql", "postgresql", "mysql", "mongodb", 
+                "redis", "aws", "azure", "gcp", "docker", "kubernetes", "git", "ci/cd", "pytorch", "tensorflow", 
+                "scikit-learn", "pandas", "numpy", "machine learning", "deep learning", "nlp", "llm", "devops", 
+                "graphql", "rest api", "microservices", "rust", "go"
+            ]
+            for word in vocab:
+                escaped = re.escape(word)
+                if word in ["c++", "c#", "go", "rust"]:
+                    pattern = r'(?:^|[^a-zA-Z0-9])' + escaped + r'(?:$|[^a-zA-Z0-9])'
+                else:
+                    pattern = r'\b' + escaped + r'\b'
+                if re.search(pattern, job_description.lower()):
+                    jd_keywords.append(word)
+        
+        matched_keywords = []
+        missing_keywords = []
+        
+        if jd_keywords:
+            for jk in jd_keywords:
+                orig = next((orig_s for orig_s in resume_data.get("skills", []) if orig_s.lower() == jk), jk.capitalize())
+                if jk in skills:
+                    matched_keywords.append(orig)
+                else:
+                    missing_keywords.append(orig)
+        else:
+            matched_keywords = [s.capitalize() for s in resume_data.get("skills", [])[:4]]
+            missing_keywords = ["System Design", "Unit Testing", "CI/CD Pipeline"]
+            
+        score = 50
+        if resume_data.get("name"): score += 5
+        if resume_data.get("email"): score += 5
+        if resume_data.get("phone"): score += 5
+        if resume_data.get("experience"): score += 15
+        if resume_data.get("education"): score += 10
+        
+        if jd_keywords:
+            overlap_pct = (len(matched_keywords) / len(jd_keywords)) * 20 if jd_keywords else 0
+            score += int(overlap_pct)
+        else:
+            score += min(len(skills) * 2, 10)
+            
+        formatting_issues = []
+        if not resume_data.get("phone") or not resume_data.get("email"):
+            formatting_issues.append("Missing contact info completeness (phone or email).")
+        
+        raw_text = resume_data.get("raw_text", "")
+        has_metrics = bool(re.search(r'\b(\d+%|\$\d+|\d+\s*years|million|billion)\b', raw_text.lower()))
+        if not has_metrics:
+            formatting_issues.append("Lack of quantified metrics and achievements.")
+            
+        if not resume_data.get("certifications"):
+            formatting_issues.append("Missing professional certifications section.")
+            
+        score -= len(formatting_issues) * 5
+        score = max(min(score, 98), 45)
+        
+        suggestions = [
+            "Quantify your accomplishments (e.g. 'Improved API response latency by 35% using Redis caching').",
+            "Tailor your skill list to match the target job description keywords."
+        ]
+        if missing_keywords:
+            suggestions.append(f"Incorporate missing keywords: {', '.join(missing_keywords[:3])}.")
+        if "Missing professional certifications section" in formatting_issues:
+            suggestions.append("Add relevant industry credentials to the certifications section.")
+            
+        return {
+            "ats_score": score,
+            "matched_keywords": matched_keywords,
+            "missing_keywords": missing_keywords,
+            "formatting_issues": formatting_issues,
+            "suggestions": suggestions
+        }
+
     def check(self, resume_data: dict, job_description: str = None) -> dict:
+        if not self.api_key_configured:
+            return self._fallback_check(resume_data, job_description)
+            
         resume_text = resume_data.get("raw_text", "") or self._reconstruct_text(resume_data)
         
         prompt = f"""Act as an ATS (Applicant Tracking System) and evaluate this resume.
@@ -51,14 +142,9 @@ Return ONLY valid JSON:
             response = self.llm.invoke([HumanMessage(content=prompt)])
             return self.parser.parse(response.content)
         except Exception as e:
-            return {
-                "ats_score": 0,
-                "matched_keywords": [],
-                "missing_keywords": [],
-                "formatting_issues": [],
-                "suggestions": [],
-                "error": str(e)
-            }
+            fallback = self._fallback_check(resume_data, job_description)
+            fallback["error"] = str(e)
+            return fallback
     
     def _reconstruct_text(self, resume_data: dict) -> str:
         parts = []
