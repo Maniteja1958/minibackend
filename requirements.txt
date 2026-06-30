@@ -1,0 +1,11 @@
+fastapi
+uvicorn
+langchain
+langchain-anthropic
+anthropic
+python-multipart
+pymongo
+python-dotenv
+pypdf2
+python-docx
+requests
